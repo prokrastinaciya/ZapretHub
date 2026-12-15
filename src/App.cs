@@ -195,9 +195,9 @@ namespace ZapretHub
                         if (path == null) return null;
                         if (a.Str("for") == "zapret")
                         {
-                            if (!File.Exists(Path.Combine(path, "bin", "winws.exe")) && Directory.EnumerateFileSystemEntries(path).Any())
-                                throw new Exception(L.T("В этой папке нет zapret (bin\\winws.exe). Выберите распакованную папку zapret-discord-youtube или пустую папку для установки.",
-                                                        "This folder has no zapret (bin\\winws.exe). Choose an extracted zapret-discord-youtube folder or an empty folder to install into."));
+                            if (!ZapretManager.HasEngine(path) && Directory.EnumerateFileSystemEntries(path).Any())
+                                throw new Exception(L.T("В этой папке нет zapret (bin\\winws[2].exe). Выберите распакованную папку zapret-discord-youtube или пустую папку для установки.",
+                                                        "This folder has no zapret (bin\\winws[2].exe). Choose an extracted zapret-discord-youtube folder or an empty folder to install into."));
                             if (Misc.HasCyrillic(path)) Log.Warn("zapret", L.T("Путь содержит кириллицу — это может мешать работе zapret", "The path contains Cyrillic letters — this may break zapret"));
                             Settings.ZapretDir = path;
                         }

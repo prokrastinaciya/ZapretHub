@@ -28,7 +28,19 @@ namespace ZapretHub
         public string Bin => Path.Combine(Root, "bin") + "\\";
         public string Lists => Path.Combine(Root, "lists") + "\\";
         public string Utils => Path.Combine(Root, "utils") + "\\";
-        public bool Installed => File.Exists(Path.Combine(Root, "bin", "winws.exe"));
+        static readonly string[] Engines = { "winws2.exe", "winws.exe" };
+        static string EngineAt(string root) => Engines.FirstOrDefault(e => File.Exists(Path.Combine(root, "bin", e)));
+        public static bool HasEngine(string root) => EngineAt(root) != null;
+        public bool Installed => HasEngine(Root);
+        string Engine => EngineAt(Root) ?? throw new FileNotFoundException("Missing winws2.exe or winws.exe");
+        static IEnumerable<Process> EngineProcesses() =>
+            Engines.SelectMany(e => Process.GetProcessesByName(Path.GetFileNameWithoutExtension(e)));
+
+        internal static string PackageRoot(string dir) =>
+            Directory.EnumerateFiles(dir, "service.bat", SearchOption.AllDirectories)
+                .Select(Path.GetDirectoryName)
+                .FirstOrDefault(d => HasEngine(d) && File.Exists(Path.Combine(d, "general.bat"))
+                    && (EngineAt(d) != "winws2.exe" || File.Exists(Path.Combine(d, "lua", "zapret-lib.lua"))));
         public static string WinwsLog => Paths.File("winws.log");
 
         // ───────────────────────── info ─────────────────────────
@@ -70,12 +82,12 @@ namespace ZapretHub
                 using (var k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64).OpenSubKey(@"System\CurrentControlSet\Services\zapret"))
                 {
                     var img = k?.GetValue("ImagePath") as string;
-                    var m = img == null ? null : Regex.Match(img, "^\\s*\"?([^\"]*?winws\\.exe)", RegexOptions.IgnoreCase);
+                    var m = img == null ? null : Regex.Match(img, "^\\s*\"?([^\"]*?winws2?\\.exe)", RegexOptions.IgnoreCase);
                     if (m != null && m.Success) candidates.Add(m.Groups[1].Value);
                 }
             }
             catch { }
-            foreach (var p in Process.GetProcessesByName("winws"))
+            foreach (var p in EngineProcesses())
             {
                 try { candidates.Add(p.MainModule.FileName); } catch { }
                 p.Dispose();
@@ -88,7 +100,7 @@ namespace ZapretHub
             return null;
         }
 
-        public static bool WinwsRunning() => Process.GetProcessesByName("winws").Length > 0;
+        public static bool WinwsRunning() => EngineProcesses().Any();
 
         public static bool IsCustom(string bat) => Regex.IsMatch(bat ?? "", @"^custom \(.+\)\.bat$", RegexOptions.IgnoreCase);
 
@@ -361,17 +373,16 @@ namespace ZapretHub
             var path = Path.Combine(Root, bat);
             if (!File.Exists(path) || bat.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) throw new Exception(L.T("Стратегия не найдена: ", "Strategy not found: ") + bat);
             var lines = File.ReadAllText(path).Replace("\r\n", "\n").Split('\n');
-            int i = Array.FindIndex(lines, l => l.IndexOf("winws.exe", StringComparison.OrdinalIgnoreCase) >= 0);
-            if (i < 0) throw new Exception(L.T("В файле нет вызова winws.exe: ", "The file does not call winws.exe: ") + bat);
-
-            var first = lines[i];
-            var p = first.IndexOf("winws.exe\"", StringComparison.OrdinalIgnoreCase);
-            var cur = p >= 0 ? first.Substring(p + "winws.exe\"".Length) : first.Substring(first.IndexOf("winws.exe", StringComparison.OrdinalIgnoreCase) + "winws.exe".Length);
+            var command = new Regex(@"(?<![\w.-])(winws2?\.exe)""?(?=\s|$)", RegexOptions.IgnoreCase);
+            int i = Array.FindIndex(lines, l => command.IsMatch(l) && !Regex.IsMatch(l, @"^\s*(::|rem\s)", RegexOptions.IgnoreCase));
+            if (i < 0) throw new Exception(L.T("Нет вызова winws или winws2: ", "Missing winws or winws2 command: ") + bat);
+            var match = command.Match(lines[i]);
+            var cur = lines[i].Substring(match.Index + match.Length);
             var sb = new StringBuilder();
             while (true)
             {
                 var t = cur.TrimEnd();
-                if (t.EndsWith("^") && i + 1 < lines.Length) { sb.Append(t, 0, t.Length - 1).Append(' '); cur = lines[++i]; }
+                if (t.EndsWith("^") && i + 1 < lines.Length) { sb.Append(t, 0, t.Length - 1).Append(' '); do { cur = lines[++i]; } while (i + 1 < lines.Length && string.IsNullOrWhiteSpace(cur)); }
                 else { sb.Append(t); break; }
             }
 
@@ -393,7 +404,28 @@ namespace ZapretHub
         public string BuildArgs(string bat)
         {
             var (tcp, udp) = GameFilterPorts();
+            var lua = Path.Combine(Root, "lua") + "\\";
+            var options = "";
+            var profile = "";
+            if (Engine == "winws2.exe")
+            {
+                var config = Utils + "youtube_ws.enabled";
+                var mode = File.Exists(config) ? File.ReadAllText(config).Trim().ToLowerInvariant() : "mode=ws-disorder";
+                if (mode != "mode=disabled")
+                {
+                    options = "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"%LUA%wssize-compensate.lua\" --lua-init=@\"%LUA%wssize-retry.lua\"";
+                    var action = "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero";
+                    if (mode == "mode=ws-disorder2") action = "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero";
+                    if (mode == "mode=ws-fake")
+                    {
+                        options += " --blob=gz:0x00000000";
+                        action = "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero";
+                    }
+                    profile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello " + action + " --new";
+                }
+            }
             var args = RawArgs(bat)
+                .Replace("%YoutubeWSOptions%", options).Replace("%YoutubeWSProfile%", profile).Replace("%LUA%", lua)
                 .Replace("%BIN%", Bin).Replace("%LISTS%", Lists)
                 .Replace("%~dp0", Root.TrimEnd('\\') + "\\")
                 .Replace("%GameFilterTCP%", tcp).Replace("%GameFilterUDP%", udp).Replace("%GameFilter%", tcp == "12" ? udp : tcp)
@@ -443,8 +475,9 @@ namespace ZapretHub
             var sb = new StringBuilder();
             sb.Append("@echo off\r\nchcp 65001 > nul\r\n:: 65001 - UTF-8\r\n:: Created by Zapret Hub\r\n\r\n");
             sb.Append("cd /d \"%~dp0\"\r\ncall service.bat status_zapret\r\ncall service.bat check_updates\r\ncall service.bat load_game_filter\r\ncall service.bat load_user_lists\r\necho:\r\n\r\n");
+            if (Engine == "winws2.exe") sb.Append("call service.bat load_youtube_ws\r\nset \"LUA=%~dp0lua\\\"\r\n");
             sb.Append("set \"BIN=%~dp0bin\\\"\r\nset \"LISTS=%~dp0lists\\\"\r\ncd /d %BIN%\r\n\r\n");
-            sb.Append("start \"zapret: %~n0\" /min \"%BIN%winws.exe\" ");
+            sb.Append("start \"zapret: %~n0\" /min \"%BIN%" + Engine + "\" ");
             sb.Append(string.Join(" --new ^\r\n", blocks.Select(EscapeForBat)));
             sb.Append("\r\n");
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
@@ -463,7 +496,7 @@ namespace ZapretHub
 
         public void KillWinws()
         {
-            foreach (var p in Process.GetProcessesByName("winws"))
+            foreach (var p in EngineProcesses())
             {
                 try { p.Kill(); p.WaitForExit(4000); } catch { }
                 p.Dispose();
@@ -475,7 +508,7 @@ namespace ZapretHub
         {
             var args = BuildArgs(bat);
             LoadUserLists();
-            var exe = Bin + "winws.exe";
+            var exe = Bin + Engine;
             var cmd = $"/d /s /c \"\"{exe}\" {args} > \"{logFile}\" 2>&1\"";
             Shell.Detached("cmd.exe", cmd, Bin);
         }
@@ -505,9 +538,9 @@ namespace ZapretHub
                 TcpEnable();
                 Log.Info(Src, L.T("Запуск стратегии ", "Starting strategy ") + bat);
                 Launch(bat, WinwsLog);
-                if (!WaitWinws(5000)) throw new Exception(L.T("winws.exe не запустился. Смотрите журнал winws и запустите диагностику.", "winws.exe did not start. Check the winws log and run diagnostics."));
+                if (!WaitWinws(5000)) throw new Exception(L.T("winws не запустился. Смотрите журнал winws и запустите диагностику.", "winws did not start. Check the winws log and run diagnostics."));
                 Thread.Sleep(700);
-                if (!WinwsRunning()) throw new Exception(L.T("winws.exe завершился сразу после запуска:\n", "winws.exe exited right after starting:\n") + Misc.TailFile(WinwsLog, 2000));
+                if (!WinwsRunning()) throw new Exception(L.T("winws завершился сразу после запуска:\n", "winws exited right after starting:\n") + Misc.TailFile(WinwsLog, 2000));
                 App.Settings.LastStrategy = bat;
                 App.Settings.RunningStrategy = bat;
                 App.Settings.Save();
@@ -554,7 +587,7 @@ namespace ZapretHub
                 TcpEnable();
                 RemoveService("zapret");
                 KillWinws();
-                var binPath = "\"" + Bin + "winws.exe\" " + args;
+                var binPath = "\"" + Bin + Engine + "\" " + args;
                 var r = Shell.Run("sc.exe", "create zapret binPath= " + Shell.QuoteArg(binPath) + " DisplayName= zapret start= auto");
                 if (r.Code != 0) throw new Exception("sc create: " + r.All);
                 Shell.Run("sc.exe", "description zapret \"Zapret DPI bypass software\"");
@@ -711,8 +744,8 @@ namespace ZapretHub
                 progress(L.T("Распаковка", "Extracting"), 0.82);
                 var ex = Path.Combine(tmp, "x");
                 ZipFile.ExtractToDirectory(zipPath, ex);
-                var srcRoot = Directory.GetFiles(ex, "winws.exe", SearchOption.AllDirectories).Select(f => Path.GetDirectoryName(Path.GetDirectoryName(f))).FirstOrDefault();
-                if (srcRoot == null) throw new Exception(L.T("В архиве нет bin\\winws.exe", "The archive has no bin\\winws.exe"));
+                var srcRoot = PackageRoot(ex);
+                if (srcRoot == null) throw new Exception(L.T("Неполный архив zapret. Проверьте bin, Lua, general.bat и service.bat.", "Incomplete zapret archive. Check bin, Lua, general.bat and service.bat."));
 
                 lock (opLock)
                 {
@@ -733,7 +766,7 @@ namespace ZapretHub
                         KillWinws();
                         RemoveService("WinDivert");
                         foreach (var f in Directory.GetFiles(Lists, "*-user.txt")) keep[f] = File.ReadAllBytes(f);
-                        foreach (var f in new[] { Lists + "ipset-all.txt", Lists + "ipset-all.txt.backup", Utils + "game_filter.enabled" })
+                        foreach (var f in new[] { Lists + "ipset-all.txt", Lists + "ipset-all.txt.backup", Utils + "game_filter.enabled", Utils + "youtube_ws.enabled" })
                             if (File.Exists(f)) keep[f] = File.ReadAllBytes(f);
                         // bundled strategies are replaced by the new release; the user's own ones stay
                         foreach (var b in Directory.GetFiles(Root, "*.bat"))
